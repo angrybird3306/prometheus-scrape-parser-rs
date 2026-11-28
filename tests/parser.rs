@@ -375,7 +375,7 @@ fn parser_text_complete_aggregation_family_yields_despite_a_staged_unrelated_tai
     let stats = parser.stats();
     assert_eq!(stats.lines_total, 5);
     assert_eq!(stats.metrics_total, 2);
-    assert_eq!(stats.discarded_families, 1, "only the tail's own family");
+    assert_eq!(stats.discarded_families, 0, "the tail row never folds");
     assert_eq!(
         stats.last_error,
         Some(Error {
@@ -419,7 +419,7 @@ fn parser_text_complete_aggregation_family_yields_across_chunks_despite_a_staged
     let stats = parser.stats();
     assert_eq!(stats.lines_total, 5);
     assert_eq!(stats.metrics_total, 2);
-    assert_eq!(stats.discarded_families, 1, "only the tail's own family");
+    assert_eq!(stats.discarded_families, 0, "the tail row never folds");
     assert!(!parser.is_waiting());
 }
 
@@ -990,14 +990,14 @@ fn parser_early_drop_keeps_the_parser_usable() {
 }
 
 #[test]
-fn parser_is_waiting_tracks_the_cut_line_and_reset_folds_it() {
+fn parser_is_waiting_tracks_the_cut_line_and_reset_drops_it() {
     let mut parser = Parser::new(LenientMode);
     let mut families = Vec::new();
     merge_into(parser.parse_text(b"c 1\nc 2"), &mut families);
     // The cut line waits for its continuation.
     assert!(parser.is_waiting());
-    // reset ends the stream: the tail folds, reports the truncation,
-    // nothing waits.
+    // reset ends the stream: the tail reports the truncation, its row
+    // never folds, nothing waits.
     assert_eq!(
         parser.reset(),
         Err(Error {
@@ -1086,10 +1086,11 @@ fn parser_reset_on_a_clean_end_should_report_ok() {
 }
 
 #[test]
-fn parser_reset_should_fold_the_tail_lenient() {
+fn parser_reset_should_drop_the_unverifiable_tail() {
     // The single-call whole read stages the tail: the plain family
-    // flushed at the boundary yields whole, and the reset fold completes
-    // the tail into its own half family — counted, never yielded.
+    // flushed at the boundary yields whole, and the tail line — whose
+    // last token is unverifiable without the newline (a cut `2` is
+    // indistinguishable from a cut `25`) — never folds.
     let mut parser = Parser::new(LenientMode);
     let mut families = Vec::new();
     merge_into(parser.parse_text(b"c 1\nc 2"), &mut families);
@@ -1105,8 +1106,8 @@ fn parser_reset_should_fold_the_tail_lenient() {
     );
     let stats = parser.stats();
     assert_eq!(stats.lines_total, 2);
-    assert_eq!(stats.metrics_total, 2);
-    assert_eq!(stats.discarded_families, 1);
+    assert_eq!(stats.metrics_total, 1);
+    assert_eq!(stats.discarded_families, 0);
     assert_eq!(
         stats.last_error,
         Some(Error {
@@ -1118,10 +1119,10 @@ fn parser_reset_should_fold_the_tail_lenient() {
 }
 
 #[test]
-fn parser_reset_should_fold_the_carried_aggregation_tail() {
-    // The unterminated tail extends an open histogram: the carry holds
-    // the family back from the drain, and the reset fold completes it
-    // whole — counted, never yielded.
+fn parser_reset_should_discard_the_half_group_behind_an_unverifiable_tail() {
+    // The unterminated tail extends an open histogram, but the tail row
+    // never folds (its value is unverifiable): the family stays half —
+    // count missing — and discards at reset.
     let mut parser = Parser::new(LenientMode);
     let mut families = Vec::new();
     merge_into(
@@ -1142,7 +1143,8 @@ fn parser_reset_should_fold_the_carried_aggregation_tail() {
     );
     let stats = parser.stats();
     assert_eq!(stats.lines_total, 4);
-    // The histogram's rows fold into one model Metric, tail row included.
+    // The histogram's bucket and sum fold into one model Metric; the
+    // tail's count never arrives.
     assert_eq!(stats.metrics_total, 1);
     assert_eq!(stats.discarded_families, 1);
     assert_eq!(
@@ -1153,6 +1155,108 @@ fn parser_reset_should_fold_the_carried_aggregation_tail() {
         })
     );
     assert!(!parser.is_waiting());
+}
+
+#[test]
+fn parser_text_open_family_with_a_staged_continuation_should_hold() {
+    // The staged cut line is `h_bucket{le="2"` — plainly the family's own
+    // next row. A family must not yield while its own continuation sits
+    // in the stage, complete group or not: the hold waits for it. At
+    // reset the unverifiable tail row drops without folding, so the held
+    // family discards with the stream.
+    let mut parser = Parser::new(LenientMode);
+    let mut families = Vec::new();
+    merge_into(
+        parser.parse_text(
+            b"# TYPE h histogram\nh_bucket{le=\"+Inf\"} 1\nh_count 5\nh_sum 5.5\nh_bucket{le=\"2\"",
+        ),
+        &mut families,
+    );
+    assert!(
+        families.is_empty(),
+        "the staged line continues this family: nothing yields"
+    );
+    assert!(parser.is_waiting());
+
+    assert_eq!(
+        parser.reset(),
+        Err(Error {
+            line: 5,
+            kind: ErrorKind::UnexpectedEof,
+        })
+    );
+    let stats = parser.stats();
+    assert_eq!(stats.metrics_total, 1);
+    assert_eq!(stats.discarded_families, 1);
+    assert!(!parser.is_waiting());
+}
+
+#[test]
+fn parser_text_staged_tail_extension_should_yield_as_a_further_piece() {
+    // The staged line continues the family, so the boundary holds it; the
+    // row completes in the next chunk and the family yields whole, once.
+    let mut parser = Parser::new(LenientMode);
+    let mut families = Vec::new();
+    merge_into(
+        parser.parse_text(
+            b"# TYPE h histogram\nh_bucket{le=\"+Inf\"} 1\nh_count 5\nh_sum 5.5\nh_bucket{le=\"2\"",
+        ),
+        &mut families,
+    );
+    merge_into(parser.parse_text(b"} 2\n"), &mut families);
+    assert_eq!(
+        families.len(),
+        1,
+        "the family yields once, whole, after its staged row completes"
+    );
+    assert_eq!(parser.reset(), Ok(()));
+    assert_eq!(parser.stats().discarded_families, 0);
+
+    // The whole-slice read produces the same single family.
+    let (whole, _) = parse(
+        b"# TYPE h histogram\nh_bucket{le=\"+Inf\"} 1\nh_count 5\nh_sum 5.5\nh_bucket{le=\"2\"} 2\n",
+        TestMode::Lenient,
+    );
+    assert_eq!(
+        sorted_by_name(merge_instances_by_name(families)),
+        sorted_by_name(whole)
+    );
+}
+#[test]
+fn parser_reset_should_discard_a_family_with_any_half_sample_group() {
+    // Row /a carries bucket, count and sum; row /b never gets its sum.
+    // /a is whole data: it yields at the clean boundary. /b carries — and
+    // a piece still half a sample group at reset discards.
+    let part1 = b"# TYPE h histogram\n\
+                  h_bucket{handler=\"/a\",le=\"1\"} 1\n\
+                  h_count{handler=\"/a\"} 5\n\
+                  h_sum{handler=\"/a\"} 5.5\n";
+    let part2 = b"h_bucket{handler=\"/b\",le=\"2\"} 2\n\
+                  h_count{handler=\"/b\"} 6\n";
+
+    let mut parser = Parser::new(LenientMode);
+    let mut families = Vec::new();
+    merge_into(parser.parse_text(part1), &mut families);
+    assert_eq!(families.len(), 1, "row /a is whole: it yields");
+    assert_eq!(families[0].name.as_ref(), "h");
+    assert_eq!(families[0].metrics.len(), 1);
+    let MetricValue::Histogram(row_a) = &families[0].metrics[0].value else {
+        panic!("the family must hold the histogram");
+    };
+    assert_eq!(row_a.sample_count, Some(IntOrFloat::Int(5)));
+    assert_eq!(row_a.sample_sum, Some(5.5));
+    assert_eq!(row_a.buckets.len(), 1);
+
+    merge_into(parser.parse_text(part2), &mut families);
+    assert_eq!(
+        families.len(),
+        1,
+        "row /b is missing its sum: the piece carries, nothing yields"
+    );
+    assert_eq!(parser.reset(), Ok(()));
+    let stats = parser.stats();
+    assert_eq!(stats.metrics_total, 2);
+    assert_eq!(stats.discarded_families, 1);
 }
 
 #[test]
@@ -1213,8 +1317,8 @@ fn parser_reset_on_a_clean_end_should_discard_a_family_still_gathering_its_sampl
 #[test]
 fn parser_reset_on_a_truncated_end_should_discard_the_held_family_with_the_tail() {
     // The hold from the clean boundary rides the truncated tail: strict
-    // reports the truncation, lenient tolerates it — either way the family
-    // folds for the stats alone, never yielding.
+    // reports the truncation, lenient tolerates it — the unverifiable
+    // tail row never folds, so the family stays half and discards.
     fn run<M: Mode>(mode: M, ended: Result<(), Error>, what: &str) {
         let mut parser = Parser::new(mode);
         let mut families = Vec::new();
@@ -1263,7 +1367,7 @@ fn parser_reset_strict_should_report_the_truncated_tail() {
         // The same error lands in the finalized stats.
         assert_eq!(parser.stats().last_error, ended.err());
         assert_eq!(parser.stats().lines_total, 2);
-        assert_eq!(parser.stats().discarded_families, 1);
+        assert_eq!(parser.stats().discarded_families, 0);
     }
 }
 
@@ -1358,10 +1462,10 @@ fn ended_to_error(ended: Result<(), Error>, what: &str) -> Error {
 }
 
 #[test]
-fn parser_reset_should_count_only_the_tail_families_as_discarded() {
+fn parser_reset_should_drop_the_unverifiable_tail_row_behind_a_whole_family() {
     // Chunk one ends on a clean boundary: its family yields whole. Chunk
-    // two stages the tail; the reset fold completes it into a half
-    // family — counted, never merged back.
+    // two stages the tail; the tail row never folds (its value is
+    // unverifiable), so nothing is discarded and nothing merges back.
     let mut parser = Parser::new(LenientMode);
     let mut families = Vec::new();
     merge_into(parser.parse_text(b"c 1\nc 2\n"), &mut families);
@@ -1378,8 +1482,8 @@ fn parser_reset_should_count_only_the_tail_families_as_discarded() {
     );
     let stats = parser.stats();
     assert_eq!(stats.lines_total, 3);
-    assert_eq!(stats.metrics_total, 3);
-    assert_eq!(stats.discarded_families, 1);
+    assert_eq!(stats.metrics_total, 2);
+    assert_eq!(stats.discarded_families, 0);
 }
 
 #[test]
@@ -1430,11 +1534,11 @@ fn parser_reset_stats_should_keep_the_chained_stream_state() {
         })
     );
     let stats = parser.stats();
-    // The staged line is stream state: it still folds at reset, counting
-    // into the post-reset tally alone.
+    // The staged line is stream state: it still counts at reset (and
+    // reports the truncation), but its unverifiable row never folds.
     assert_eq!(stats.lines_total, 1);
-    assert_eq!(stats.metrics_total, 1);
-    assert_eq!(stats.discarded_families, 1);
+    assert_eq!(stats.metrics_total, 0);
+    assert_eq!(stats.discarded_families, 0);
     assert!(!parser.is_waiting());
 }
 

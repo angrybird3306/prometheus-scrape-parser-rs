@@ -386,6 +386,7 @@ pub fn payloads() -> Vec<(&'static str, &'static [u8])> {
     vec![
         ("cross_family", CROSS_FAMILY),
         ("aggregates", AGGREGATES),
+        ("interleaved", INTERLEAVED_AGGREGATES),
         ("utf8_and_blanks", UTF8_AND_BLANKS.as_bytes()),
         ("lenient_partial", LENIENT_PARTIAL),
         ("truncated", TRUNCATED),

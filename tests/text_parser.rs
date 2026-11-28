@@ -25,8 +25,8 @@
 mod common;
 
 use common::{
-    SKIPPED_LABELED, TestMode, merge_by_name, merge_instances_by_name, mid_row_cut_histogram,
-    modes, parse, payloads, scattered_histogram, sorted_by_name,
+    INTERLEAVED_AGGREGATES, SKIPPED_LABELED, TestMode, merge_by_name, merge_instances_by_name,
+    mid_row_cut_histogram, modes, parse, payloads, rows_whole, scattered_histogram, sorted_by_name,
 };
 use prometheus_scrape_parser_rs::{
     ErrorKind, IntOrFloat, LenientMode, MetricFamily, MetricType, MetricValue, StageArea, Stats,
@@ -130,6 +130,10 @@ fn assert_stats_matches_reference(got: &Stats, whole: &Stats, what: &str) {
         got.skipped_families, whole.skipped_families,
         "{what}: family skip count"
     );
+    assert_eq!(
+        got.metrics_total, whole.metrics_total,
+        "{what}: metric count"
+    );
     assert_eq!(got.last_error, whole.last_error, "{what}: last_error");
 }
 
@@ -145,9 +149,11 @@ fn text_parser_single_instance_should_equal_whole_slice_exactly() {
             );
             assert_stats_matches_reference(&stats, &whole_stats, &format!("{mode_name}/{name}"));
             if name != "truncated" {
-                // The truncated tail re-folds at `finish`, so its
-                // metadata-only prefix family prunes at the mid-parse
-                // flush where the whole-slice prune happens only at the end.
+                // The truncated payload's metadata-only prefix family
+                // prunes at the mid-parse flush where the whole-slice
+                // prune happens only at the end; the tail itself never
+                // folds (its last token is unverifiable without the
+                // newline).
                 assert_eq!(
                     stats.pruned_families, whole_stats.pruned_families,
                     "{mode_name}/{name}: prune count differs"
@@ -496,13 +502,53 @@ fn text_parser_truncated_tail_should_error_at_finish_in_lenient() {
     assert_eq!(
         sorted_by_name(merge_instances_by_name(families)),
         sorted_by_name(whole),
-        "the unterminated tail must fold at finish"
+        "the unverifiable tail must not fold at finish"
     );
     assert_eq!(stats.last_error, whole_stats.last_error);
     let err = whole_stats.last_error.as_ref().unwrap();
     assert_eq!(err.line, 2);
     assert!(matches!(err.kind, ErrorKind::UnexpectedEof));
     assert_eq!(stats.lines_total, whole_stats.lines_total);
+}
+
+#[test]
+fn text_parser_batch_whole_read_should_not_fold_the_unverifiable_tail() {
+    // Without its terminating newline the tail line's last token is
+    // unverifiable — a cut `2` is indistinguishable from a cut `25` —
+    // so the tail never folds, in the batch whole read just like the
+    // streaming facade.
+    fn run(mode: TestMode, what: &str) {
+        let input: &[u8] = b"c 1\nc 2";
+        let (families, stats) = parse(input, mode);
+        assert_eq!(families.len(), 1, "{what}: only the terminated row folds");
+        assert_eq!(families[0].metrics.len(), 1, "{what}");
+        assert_eq!(families[0].name.as_ref(), "c", "{what}");
+        assert_eq!(stats.lines_total, 2, "{what}");
+        assert_eq!(stats.metrics_total, 1, "{what}");
+        let err = stats.last_error.as_ref().unwrap();
+        assert_eq!(err.line, 2, "{what}");
+        assert!(matches!(err.kind, ErrorKind::UnexpectedEof), "{what}");
+    }
+    run(TestMode::Lenient, "lenient");
+    run(TestMode::StrictUtf8, "strict-utf8");
+    run(TestMode::StrictLegacy, "strict-legacy");
+}
+
+#[test]
+fn text_parser_one_line_instances_should_never_yield_a_half_sample_group() {
+    // Two aggregation families' rows interleave line by line: the carry
+    // holds every gathering family, so each instance's yield is whole or
+    // nothing at all, the merged families equal the whole slice, and the
+    // metric counts agree (an interleaved split used to double-count).
+    let (whole, whole_stats) = parse(INTERLEAVED_AGGREGATES, TestMode::Lenient);
+    let (families, stats) = collect_by_lines(INTERLEAVED_AGGREGATES, 1, TestMode::Lenient);
+    assert_eq!(stats.metrics_total, whole_stats.metrics_total);
+    assert!(rows_whole(&families), "every piece is a whole sample group");
+    assert_eq!(
+        sorted_by_name(merge_instances_by_name(families)),
+        sorted_by_name(whole),
+        "merged pieces must reassemble the whole slice"
+    );
 }
 
 #[test]
