@@ -375,9 +375,9 @@ request_duration_microseconds_count 2693
 
 pub const ERROR_SCENARIO_47_INPUT: &str = r#"{} 3.14"#;
 
-// Multi-violation inputs: each breaks two rules whose errors Go and this
-// crate order differently. These pin the answers this crate reports today
-// (see the multi-violation section in scenarios.rs).
+// Multi-violation inputs: each breaks two rules whose winner Go's reading
+// order picks. These pin Go's pick (see the multi-violation section in
+// scenarios.rs); C8's woven checks must report exactly these.
 pub const MULTI_RESERVED_BAD_VALUE_INPUT: &str = r#"m{__name__="x"} bad
 "#;
 
@@ -399,6 +399,82 @@ pub const MULTI_TYPE_AFTER_SAMPLES_BOGUS_INPUT: &str = r#"m 1
 pub const MULTI_SECOND_TYPE_SUFFIX_BOGUS_INPUT: &str = r#"# TYPE s summary
 s_count 1
 # TYPE s_count bogus
+"#;
+
+// A bad `le`/`quantile` value is validated at value-read time in Go, before
+// the later duplicate fires.
+pub const MULTI_BAD_LE_DUP_LABEL_INPUT: &str = r#"# TYPE h histogram
+h_bucket{le="x",a="1",a="2"} 1
+"#;
+
+pub const MULTI_BAD_QUANTILE_DUP_LABEL_INPUT: &str = r#"# TYPE s summary
+s{quantile="x",a="1",a="2"} 1
+"#;
+
+// The name's escape error fires at read time, before the reserved label.
+pub const MULTI_NAME_ESCAPE_RESERVED_INPUT: &str = r#""a\tb"{__name__="x"} 1
+"#;
+
+// A line-1 escape error beats the second-HELP line that follows.
+pub const MULTI_HELP_ESCAPE_THEN_GOOD_INPUT: &str = r#"# HELP m \t
+# HELP m h
+"#;
+
+// The invalid label name fires at name-read time, before the later `le`.
+pub const MULTI_INVALID_LABEL_NAME_BAD_LE_INPUT: &str = r#"# TYPE h histogram
+h_bucket{"a-b"="1",le="x"} 1
+"#;
+
+// The second-TYPE gate fires before the (truncated) type token is read.
+pub const MULTI_TRUNCATED_SECOND_TYPE_INPUT: &str = r#"# TYPE m counter
+# TYPE m coun"#;
+
+// A timestamp error on line 1 beats the later TYPE line (cross-line order).
+pub const MULTI_BAD_TIMESTAMP_THEN_TYPE_INPUT: &str = r#"m 1 bad
+# TYPE m counter
+"#;
+
+// The reserved label still wins under a preceding TYPE line.
+pub const MULTI_RESERVED_AFTER_TYPE_INPUT: &str = r#"# TYPE m counter
+m{__name__="x"} 1
+"#;
+
+// Duplicate special labels: exempt on typed aggregation families, still
+// duplicates elsewhere.
+pub const DUP_QUANTILE_SUMMARY_INPUT: &str = r#"# TYPE s summary
+s{quantile="0.5",quantile="0.9"} 1
+"#;
+
+pub const DUP_LE_HISTOGRAM_INPUT: &str = r#"# TYPE h histogram
+h_bucket{le="1",le="2"} 1
+"#;
+
+pub const DUP_QUANTILE_UNTYPED_INPUT: &str = r#"m{quantile="0.5",quantile="0.9"} 1
+"#;
+
+pub const DUP_LE_UNTYPED_INPUT: &str = r#"m{le="1",le="2"} 1
+"#;
+
+pub const DUP_LE_COUNTER_INPUT: &str = r#"# TYPE c counter
+c{le="1",le="2"} 1
+"#;
+
+// Bare `# HELP`/`# TYPE` lines (nothing after the name) touch no family
+// state: the first real line of the kind stands first. A trailing sample
+// keeps the family out of the prune list so the metadata is observable.
+pub const BARE_HELP_THEN_REAL_INPUT: &str = r#"# HELP m
+# HELP m x
+m 1
+"#;
+
+pub const REAL_HELP_THEN_BARE_INPUT: &str = r#"# HELP m a
+# HELP m
+m 1
+"#;
+
+pub const BARE_TYPE_THEN_REAL_INPUT: &str = r#"# TYPE m
+# TYPE m counter
+m 1
 "#;
 
 // Truncated-token inputs: EOF cuts the final line mid-token, so the honest

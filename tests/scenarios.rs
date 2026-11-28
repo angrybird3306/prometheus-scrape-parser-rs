@@ -37,7 +37,9 @@ use std::borrow::Cow;
 mod common;
 
 use common::scenarios::{
-    BAD_LE_THEN_GOOD_LE_INPUT, BAD_QUANTILE_THEN_GOOD_QUANTILE_INPUT, DUPLICATE_VALID_LE_INPUT,
+    BAD_LE_THEN_GOOD_LE_INPUT, BAD_QUANTILE_THEN_GOOD_QUANTILE_INPUT, BARE_HELP_THEN_REAL_INPUT,
+    BARE_TYPE_THEN_REAL_INPUT, DUP_LE_COUNTER_INPUT, DUP_LE_HISTOGRAM_INPUT, DUP_LE_UNTYPED_INPUT,
+    DUP_QUANTILE_SUMMARY_INPUT, DUP_QUANTILE_UNTYPED_INPUT, DUPLICATE_VALID_LE_INPUT,
     EOF_BRACE_INPUT, EOF_LABEL_EQ_INPUT, EOF_LABEL_VALUE_OPEN_INPUT, EOF_NAME_BACKSLASH_INPUT,
     EOF_NAME_DOUBLE_BACKSLASH_INPUT, EOF_NAME_INPUT, EOF_NAME_SPACE_INPUT, EOF_QUOTED_NAME_INPUT,
     EOF_QUOTED_NAME_SPACE_INPUT, EOF_TYPE_BOGUS_INPUT, EOF_VALUE_BRACE_SPACE_INPUT,
@@ -64,14 +66,18 @@ use common::scenarios::{
     HISTOGRAM_COUNT_BELOW_U64_RANGE_BOUNDARY_INPUT, HISTOGRAM_COUNT_SUFFIX_FAMILY_INPUT,
     HISTOGRAM_SUM_SUFFIX_FAMILY_INPUT, LENIENT_FALLBACK_BAD_LE_INPUT,
     LENIENT_FALLBACK_BAD_QUANTILE_INPUT, LENIENT_FALLBACK_BAD_THEN_GOOD_LE_INPUT,
-    MULTI_DUP_LABEL_BAD_VALUE_INPUT, MULTI_RESERVED_BAD_VALUE_INPUT,
-    MULTI_SECOND_HELP_BAD_ESCAPE_INPUT, MULTI_SECOND_TYPE_BOGUS_INPUT,
-    MULTI_SECOND_TYPE_SUFFIX_BOGUS_INPUT, MULTI_TYPE_AFTER_SAMPLES_BOGUS_INPUT,
-    NAME_BACKSLASH_SPACE_INPUT, NAME_DOUBLE_BACKSLASH_SPACE_INPUT, SCENARIO_0_INPUT,
-    SCENARIO_1_INPUT, SCENARIO_2_INPUT, SCENARIO_3_INPUT, SCENARIO_4_INPUT, SCENARIO_5_INPUT,
-    SCENARIO_6_INPUT, SCENARIO_7_INPUT, SCENARIO_8_INPUT, SCENARIO_9_INPUT, SCENARIO_10_INPUT,
-    SCENARIO_11_INPUT, SCENARIO_12_INPUT, SCENARIO_13_INPUT, SCENARIO_14_INPUT, SCENARIO_15_INPUT,
-    SCENARIO_16_INPUT, SCENARIO_17_INPUT, SPURIOUS_TABS_EVERYWHERE_INPUT,
+    MULTI_BAD_LE_DUP_LABEL_INPUT, MULTI_BAD_QUANTILE_DUP_LABEL_INPUT,
+    MULTI_BAD_TIMESTAMP_THEN_TYPE_INPUT, MULTI_DUP_LABEL_BAD_VALUE_INPUT,
+    MULTI_HELP_ESCAPE_THEN_GOOD_INPUT, MULTI_INVALID_LABEL_NAME_BAD_LE_INPUT,
+    MULTI_NAME_ESCAPE_RESERVED_INPUT, MULTI_RESERVED_AFTER_TYPE_INPUT,
+    MULTI_RESERVED_BAD_VALUE_INPUT, MULTI_SECOND_HELP_BAD_ESCAPE_INPUT,
+    MULTI_SECOND_TYPE_BOGUS_INPUT, MULTI_SECOND_TYPE_SUFFIX_BOGUS_INPUT,
+    MULTI_TRUNCATED_SECOND_TYPE_INPUT, MULTI_TYPE_AFTER_SAMPLES_BOGUS_INPUT,
+    NAME_BACKSLASH_SPACE_INPUT, NAME_DOUBLE_BACKSLASH_SPACE_INPUT, REAL_HELP_THEN_BARE_INPUT,
+    SCENARIO_0_INPUT, SCENARIO_1_INPUT, SCENARIO_2_INPUT, SCENARIO_3_INPUT, SCENARIO_4_INPUT,
+    SCENARIO_5_INPUT, SCENARIO_6_INPUT, SCENARIO_7_INPUT, SCENARIO_8_INPUT, SCENARIO_9_INPUT,
+    SCENARIO_10_INPUT, SCENARIO_11_INPUT, SCENARIO_12_INPUT, SCENARIO_13_INPUT, SCENARIO_14_INPUT,
+    SCENARIO_15_INPUT, SCENARIO_16_INPUT, SCENARIO_17_INPUT, SPURIOUS_TABS_EVERYWHERE_INPUT,
     SPURIOUS_TRAILING_BLANK_INPUT, SPURIOUS_TRAILING_TAB_INPUT, SPURIOUS_TRAILING_TWO_BLANKS_INPUT,
     STRICT_ABORT_PARTIAL_INPUT, SUMMARY_COUNT_2P63_INPUT, SUMMARY_COUNT_ABOVE_U64_RANGE_INPUT,
     SUMMARY_COUNT_INFINITE_INPUT, SUMMARY_COUNT_NAN_INPUT, SUMMARY_COUNT_NEG_FRACTIONAL_INPUT,
@@ -1200,73 +1206,239 @@ fn text_parse_error_47_empty_braces_with_no_metric_name_should_fail_with_error_i
     );
 }
 
-// ================ multiple violations: no priority chasing ================
-// A line (or a TYPE chain) violating several rules reports whichever error
-// this crate's reading order finds first; Go's state machine picks by its
-// own validation order. Both are meaningful errors on the right line —
-// Go's priority is deliberately not replicated (see "Known deviations
-// from Go" in the README). These tests pin the answers so a refactor
-// cannot silently change them. Go's differing pick is noted per test.
+// ============ multiple violations: Go's reading order, replicated ============
+// A line violating several rules reports the violation Go's state machine
+// hits first: the strict checks run at the positions Go validates at —
+// the label checks at label-name/label-value read time, the second
+// HELP/TYPE gates before the text or type token is read. These tests pin
+// the answers; a check that drifts from Go's position flips one of them.
 
-// Go reports the reserved __name__ label first; the bad value is what this
-// crate's lexer hits first.
+// Duplicate special labels are exempt on typed aggregation families and
+// still duplicates elsewhere.
 #[test]
-fn multi_violation_reserved_label_with_bad_value_should_fail_with_expected_float_as_value() {
+fn strict_allows_duplicate_quantile_labels_on_a_summary_family() {
+    let (_, err) = parse_strict(DUP_QUANTILE_SUMMARY_INPUT.as_bytes(), Scheme::Utf8);
+    assert_eq!(err, None);
+}
+
+#[test]
+fn strict_allows_duplicate_le_labels_on_a_histogram_family() {
+    let (_, err) = parse_strict(DUP_LE_HISTOGRAM_INPUT.as_bytes(), Scheme::Utf8);
+    assert_eq!(err, None);
+}
+
+#[test]
+fn strict_reports_duplicate_quantile_labels_on_an_untyped_family() {
+    assert_error_scenario(
+        DUP_QUANTILE_UNTYPED_INPUT,
+        "text format parsing error in line 1: duplicate label names for metric \"m\"",
+        "",
+    );
+}
+
+#[test]
+fn strict_reports_duplicate_le_labels_on_an_untyped_family() {
+    assert_error_scenario(
+        DUP_LE_UNTYPED_INPUT,
+        "text format parsing error in line 1: duplicate label names for metric \"m\"",
+        "",
+    );
+}
+
+#[test]
+fn strict_reports_duplicate_le_labels_on_a_counter_family() {
+    assert_error_scenario(
+        DUP_LE_COUNTER_INPUT,
+        "text format parsing error in line 2: duplicate label names for metric \"c\"",
+        "",
+    );
+}
+
+// A bare `# HELP`/`# TYPE` line (nothing after the name) touches no family
+// state, so the first real line of the kind stands first.
+#[test]
+fn bare_help_line_records_nothing_and_a_later_help_line_stands_first() {
+    assert_scenario_passes(
+        BARE_HELP_THEN_REAL_INPUT,
+        vec![family(
+            "m",
+            MetricType::Untyped,
+            Some("x"),
+            vec![metric(vec![], 1.0, None)],
+        )],
+    );
+}
+
+#[test]
+fn bare_help_line_after_a_real_one_is_a_comment() {
+    assert_scenario_passes(
+        REAL_HELP_THEN_BARE_INPUT,
+        vec![family(
+            "m",
+            MetricType::Untyped,
+            Some("a"),
+            vec![metric(vec![], 1.0, None)],
+        )],
+    );
+}
+
+#[test]
+fn bare_type_line_records_nothing_and_a_later_type_line_stands_first() {
+    assert_scenario_passes(
+        BARE_TYPE_THEN_REAL_INPUT,
+        vec![family(
+            "m",
+            MetricType::Counter,
+            None,
+            vec![metric(vec![], 1.0, None)],
+        )],
+    );
+}
+
+// Go reports the reserved __name__ label at label-name read time, before
+// the sample value is even looked at.
+#[test]
+fn multi_violation_reserved_label_with_bad_value_should_fail_with_reserved_label_name() {
     assert_error_scenario(
         MULTI_RESERVED_BAD_VALUE_INPUT,
-        "text format parsing error in line 1: expected float as value",
+        "text format parsing error in line 1: label name \"__name__\" is reserved",
         "",
     );
 }
 
-// Go reports the duplicate label names first.
+// Go reports the duplicate label names at the second name read, before the
+// trailing sample value.
 #[test]
-fn multi_violation_duplicate_labels_with_bad_value_should_fail_with_expected_float_as_value() {
+fn multi_violation_duplicate_labels_with_bad_value_should_fail_with_duplicate_label_names() {
     assert_error_scenario(
         MULTI_DUP_LABEL_BAD_VALUE_INPUT,
-        "text format parsing error in line 1: expected float as value",
+        "text format parsing error in line 1: duplicate label names for metric \"m\"",
         "",
     );
 }
 
-// Go reports the second HELP line first.
+// Go's second-HELP gate fires before the docstring is read.
 #[test]
-fn multi_violation_second_help_with_bad_escape_should_fail_with_invalid_escape_sequence() {
+fn multi_violation_second_help_with_bad_escape_should_fail_with_second_help_line() {
     assert_error_scenario(
         MULTI_SECOND_HELP_BAD_ESCAPE_INPUT,
-        "text format parsing error in line 2: invalid escape sequence '\\t'",
+        "text format parsing error in line 2: second HELP line for metric name \"m\"",
         "",
     );
 }
 
-// Go reports the second TYPE line first.
+// Go's second-TYPE gate fires before the type token is parsed.
 #[test]
-fn multi_violation_second_type_with_bogus_type_should_fail_with_unknown_metric_type() {
+fn multi_violation_second_type_with_bogus_type_should_fail_with_second_type_line() {
     assert_error_scenario(
         MULTI_SECOND_TYPE_BOGUS_INPUT,
-        "text format parsing error in line 2: unknown metric type",
+        "text format parsing error in line 2: second TYPE line for metric name \"m\", or TYPE reported after samples",
         "",
     );
 }
 
-// Go reports TYPE-reported-after-samples first.
+// A sample's implicit type still arms Go's second-TYPE gate.
 #[test]
-fn multi_violation_type_after_samples_with_bogus_type_should_fail_with_unknown_metric_type() {
+fn multi_violation_type_after_samples_with_bogus_type_should_fail_with_second_type_line() {
     assert_error_scenario(
         MULTI_TYPE_AFTER_SAMPLES_BOGUS_INPUT,
-        "text format parsing error in line 2: unknown metric type",
+        "text format parsing error in line 2: second TYPE line for metric name \"m\", or TYPE reported after samples",
         "",
     );
 }
 
-// Go reports the second TYPE of the suffix-resolved family "s" first; the
-// suffix TYPE fold runs in this crate's fold phase, after the lexer's
-// type-keyword check.
+// The suffix-resolved family carries the gate: TYPE s_count resolves to the
+// already-typed s.
 #[test]
-fn multi_violation_second_type_via_suffix_with_bogus_type_should_fail_with_unknown_metric_type() {
+fn multi_violation_second_type_via_suffix_with_bogus_type_should_fail_with_second_type_line() {
     assert_error_scenario(
         MULTI_SECOND_TYPE_SUFFIX_BOGUS_INPUT,
-        "text format parsing error in line 3: unknown metric type",
+        "text format parsing error in line 3: second TYPE line for metric name \"s\", or TYPE reported after samples",
+        "",
+    );
+}
+
+// A bad `le` value is validated at value-read time, before the duplicate
+// the later labels produce.
+#[test]
+fn multi_violation_bad_le_then_dup_labels_should_fail_with_expected_float_as_le() {
+    assert_error_scenario(
+        MULTI_BAD_LE_DUP_LABEL_INPUT,
+        "text format parsing error in line 2: expected float as value for 'le' label, got \"x\"",
+        "",
+    );
+}
+
+// Same for a bad quantile on a summary family.
+#[test]
+fn multi_violation_bad_quantile_then_dup_labels_should_fail_with_expected_float_as_quantile() {
+    assert_error_scenario(
+        MULTI_BAD_QUANTILE_DUP_LABEL_INPUT,
+        "text format parsing error in line 2: expected float as value for 'quantile' label, got \"x\"",
+        "",
+    );
+}
+
+// The metric name's escape error fires at read time, before any label check.
+#[test]
+fn multi_violation_name_escape_and_reserved_label_should_fail_with_invalid_escape_sequence() {
+    assert_error_scenario(
+        MULTI_NAME_ESCAPE_RESERVED_INPUT,
+        "text format parsing error in line 1: invalid escape sequence '\\t'",
+        "",
+    );
+}
+
+// A line-1 escape error beats the second-HELP line that follows.
+#[test]
+fn multi_violation_help_escape_then_good_help_should_fail_with_invalid_escape_sequence() {
+    assert_error_scenario(
+        MULTI_HELP_ESCAPE_THEN_GOOD_INPUT,
+        "text format parsing error in line 1: invalid escape sequence '\\t'",
+        "",
+    );
+}
+
+// The invalid label name fires at name-read time under legacy, before the
+// later `le`; Utf8 accepts the quoted name, so the `le` value error fires
+// instead — at value-read time under the woven checks.
+#[test]
+fn multi_violation_invalid_label_name_and_bad_le_should_fail_with_invalid_label_name() {
+    assert_error_scenario(
+        MULTI_INVALID_LABEL_NAME_BAD_LE_INPUT,
+        "text format parsing error in line 2: expected float as value for 'le' label, got \"x\"",
+        "text format parsing error in line 2: invalid label name \"a-b\"",
+    );
+}
+
+// The second-TYPE gate fires even when the type token the line carries is
+// cut off by the end of input.
+#[test]
+fn multi_violation_truncated_second_type_should_fail_with_second_type_line() {
+    assert_error_scenario(
+        MULTI_TRUNCATED_SECOND_TYPE_INPUT,
+        "text format parsing error in line 2: second TYPE line for metric name \"m\", or TYPE reported after samples",
+        "",
+    );
+}
+
+// Guards: cross-line order (a line-1 error beats a later metadata line) and
+// the reserved label under a preceding TYPE line behave today and must keep
+// doing so.
+#[test]
+fn multi_violation_bad_timestamp_then_type_should_fail_with_expected_timestamp() {
+    assert_error_scenario(
+        MULTI_BAD_TIMESTAMP_THEN_TYPE_INPUT,
+        "text format parsing error in line 1: expected integer as timestamp, got \"bad\"",
+        "",
+    );
+}
+
+#[test]
+fn multi_violation_reserved_label_after_type_should_fail_with_reserved_label_name() {
+    assert_error_scenario(
+        MULTI_RESERVED_AFTER_TYPE_INPUT,
+        "text format parsing error in line 2: label name \"__name__\" is reserved",
         "",
     );
 }
