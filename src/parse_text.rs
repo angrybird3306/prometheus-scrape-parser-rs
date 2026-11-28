@@ -162,15 +162,21 @@ impl<'a, M: Mode> TextParser<'a, M> {
             if !self.staging.line.is_empty() {
                 let staged = std::mem::take(&mut self.staging.line);
                 self.saw_residual = true;
-                // A residual line that itself errors (strict abort included)
-                // owns the final error; only a cleanly folded partial last
-                // line reports the truncation.
+                // The residual line folds for its errors alone: without
+                // its terminating newline the last token is unverifiable
+                // (a cut `2` is indistinguishable from a cut `25`), so its
+                // data effects — created families and rows — roll back.
+                // Its own error, when it has one, still owns the end.
+                let pending_before = self.assembler.pending_len();
+                let metrics_before = self.stats.metrics_total;
                 if self.fold_line(&staged, false, StageOwned) && !self.last_blank {
                     self.stats.last_error = Some(Error {
                         line: self.line_no,
                         kind: ErrorKind::UnexpectedEof,
                     });
                 }
+                self.assembler.truncate_pending(pending_before);
+                self.stats.metrics_total = metrics_before;
             }
             self.stats.pruned_families += self.assembler.flush_ready();
             self.finished = true;

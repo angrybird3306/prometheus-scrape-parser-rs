@@ -374,7 +374,7 @@ fn parser_text_complete_aggregation_family_yields_despite_a_staged_unrelated_tai
     );
     let stats = parser.stats();
     assert_eq!(stats.lines_total, 5);
-    assert_eq!(stats.metrics_total, 2);
+    assert_eq!(stats.metrics_total, 1);
     assert_eq!(stats.discarded_families, 0, "the tail row never folds");
     assert_eq!(
         stats.last_error,
@@ -418,7 +418,7 @@ fn parser_text_complete_aggregation_family_yields_across_chunks_despite_a_staged
     );
     let stats = parser.stats();
     assert_eq!(stats.lines_total, 5);
-    assert_eq!(stats.metrics_total, 2);
+    assert_eq!(stats.metrics_total, 1);
     assert_eq!(stats.discarded_families, 0, "the tail row never folds");
     assert!(!parser.is_waiting());
 }

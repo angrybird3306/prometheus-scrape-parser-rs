@@ -57,43 +57,38 @@ fn strict_parse_on_scenarios_should_match_lenient_when_strict_passes() {
 
 // Go error scenario "0: No new-line at end of input." fails strict parsing
 // with "unexpected end of input stream"; lenient parsing records the same
-// truncation instead of silently accepting a cut-off input.
+// truncation instead of silently accepting a cut-off input. The tail
+// line's last token is unverifiable without the newline, so nothing folds.
 #[test]
 fn lenient_error_case_0_no_new_line_at_end_of_input_should_record_truncation_error() {
     let (got, stats) = parse(b"metric_a 1", TestMode::Lenient);
-    assert_eq!(got.len(), 1);
-    assert_eq!(got[0].name, "metric_a");
-    assert_eq!(got[0].metrics[0].value, MetricValue::Sample(1.0));
+    assert_eq!(got.len(), 0);
     let err = stats.last_error.as_ref().unwrap();
     assert_eq!(err.line, 1);
     assert!(matches!(err.kind, ErrorKind::UnexpectedEof));
 }
 
 // The full scenario-0 input: the truncation reports at its own line number,
-// after both complete families have folded.
+// after the complete family has folded. The unterminated tail line never
+// folds — its last token is unverifiable.
 #[test]
 #[allow(clippy::approx_constant)] // the input carries the literal 3.14, not pi
 fn lenient_error_case_0_truncated_after_complete_family_should_record_truncation_error() {
     let (got, stats) = parse(ERROR_SCENARIO_0_INPUT.as_bytes(), TestMode::Lenient);
-    assert_eq!(got.len(), 2);
+    assert_eq!(got.len(), 1);
     assert_eq!(got[0].name, "bla");
     assert_eq!(got[0].metrics[0].value, MetricValue::Sample(3.14));
-    assert_eq!(got[1].name, "blubber");
-    assert_eq!(got[1].metrics[0].value, MetricValue::Sample(42.0));
     let err = stats.last_error.as_ref().unwrap();
     assert_eq!(err.line, 3);
     assert!(matches!(err.kind, ErrorKind::UnexpectedEof));
 }
 
-// A truncated TYPE+sample tail records the truncation without dropping the
-// cleanly folded content.
+// A truncated TYPE+sample tail records the truncation; the unverifiable
+// tail row never folds, so the metadata-only family prunes away.
 #[test]
 fn lenient_on_truncated_final_sample_should_record_truncation_error() {
     let (got, stats) = parse(b"# TYPE t counter\nt 1", TestMode::Lenient);
-    assert_eq!(got.len(), 1);
-    assert_eq!(got[0].name, "t");
-    assert_eq!(got[0].metrics.len(), 1);
-    assert_eq!(got[0].metrics[0].value, MetricValue::Sample(1.0));
+    assert_eq!(got.len(), 0);
     assert_eq!(stats.lines_total, 2);
     assert_eq!(stats.skipped_lines, 0);
     let err = stats.last_error.as_ref().unwrap();

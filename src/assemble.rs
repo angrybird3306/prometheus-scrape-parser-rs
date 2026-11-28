@@ -693,6 +693,30 @@ impl<'a> Assembler<'a> {
         std::mem::take(&mut self.created_metrics)
     }
 
+    /// The number of live pending families.
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending_metric_families.len()
+    }
+
+    /// Drops pending families created at or past `len`, clearing their
+    /// table slots: the residual tail line folds for its errors alone,
+    /// and whatever families its (unverifiable) data seeded must never
+    /// surface at the final drain.
+    pub(crate) fn truncate_pending(&mut self, len: usize) {
+        if self.pending_metric_families.len() <= len {
+            return;
+        }
+        for family in self.pending_metric_families.drain(len..) {
+            if let Some(entry) = self.families.map.get_mut(family.name.as_ref())
+                && entry.slot.is_some_and(|slot| slot >= len)
+            {
+                entry.slot = None;
+            }
+        }
+        self.last = None;
+        self.strict_last = None;
+    }
+
     pub(crate) fn fold_sample(
         &mut self,
         sample: &mut SampleLine<'a>,

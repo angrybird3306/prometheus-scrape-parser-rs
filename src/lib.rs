@@ -76,13 +76,12 @@ pub struct Stats {
     /// has no Go counterpart.
     pub skipped_families: u64,
     pub pruned_families: u64,
-    /// Families the facade's [`Parser::reset`] fold completed without
-    /// yielding: a chunked feed's tail completes only half of its family,
-    /// so the facade folds it for the stats and drops the rows — drive
-    /// [`TextParser`] directly when the tail rows matter. So does an
-    /// aggregation family the stream ends on while it still gathers its
-    /// sample group (a histogram without its `_sum`, say): rows never
-    /// yield half a sample group.
+    /// Families dropped at the facade's [`Parser::reset`]: an aggregation
+    /// family the stream ends on while it still gathers its sample group
+    /// (a histogram without its `_sum`, say) discards — rows never yield
+    /// half a sample group, and the stream's staged tail line never folds
+    /// (its last token is unverifiable without the terminating newline),
+    /// so no tail data is counted here.
     pub discarded_families: u64,
     pub last_error: Option<Error>,
 }

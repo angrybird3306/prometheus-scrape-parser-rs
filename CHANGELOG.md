@@ -20,6 +20,7 @@ Fixed:
 - fix: yield complete family for interleaved histogram & summary
 - fix: reset_stats should clear internal states as well
 - fix: parse segarated protobuf inputs
+- fix: raise EOF on truncated tail line
 
 Added:
 - feat: more accurate error messages

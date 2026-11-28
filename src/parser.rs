@@ -94,14 +94,16 @@ impl<M: Mode> Parser<M> {
             || self.proto_parser.is_waiting()
     }
 
-    /// Ends the stream: the staged text tail folds as the unterminated
-    /// final line, its families counting into
-    /// [`Stats::discarded_families`] without yielding — so does an
-    /// aggregation family the stream ends on while it still gathers its
-    /// sample group (rows never yield half a sample group); the chained
-    /// state — the mode's validation state included — clears for a fresh
-    /// stream, capacities kept, [`stats`](Self::stats) keeping the final
-    /// totals.
+    /// Ends the stream: the staged text tail — whose last token is
+    /// unverifiable without its terminating newline — never folds; it
+    /// counts as a line and reports the truncation as `Err` unless its
+    /// own error owns the end. An aggregation family the stream ends on
+    /// while it still gathers its sample group discards into
+    /// [`Stats::discarded_families`] (rows never yield half a sample
+    /// group); complete data has already yielded through the iterators.
+    /// The chained state — the mode's validation state included — clears
+    /// for a fresh stream, capacities kept, [`stats`](Self::stats) keeping
+    /// the final totals.
     ///
     /// `Err` reports an unclean end: a truncated tail, a tail erroring
     /// under the fold (its own error then owns the end), or a staged proto
