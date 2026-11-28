@@ -12,6 +12,12 @@ categories = ["parser-implementations", "development-tools", "network-programmin
 authors = ["angrybird3306"]
 exclude = ["examples"]
 
+[features]
+# x86_64: the plain-name scan classifies bytes through an SSSE3 `pshufb`
+# nibble table (runtime-detected, scalar fallback kept). Off by default so
+# default builds stay portable; the measured effect is −3~5% whole/strict.
+ssse3 = []
+
 [dependencies]
 buffa = "0.9.2"
 buffa-types = "0.9.2"

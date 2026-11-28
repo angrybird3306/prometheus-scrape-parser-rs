@@ -53,6 +53,22 @@ pub fn find_byte2(n1: u8, n2: u8, haystack: &[u8]) -> Option<usize> {
 /// `[a-zA-Z0-9_]` plus `:` when `colon`; a `"` stops it as well.
 #[inline]
 pub fn find_non_name_byte(colon: bool, haystack: &[u8]) -> usize {
+    #[cfg(all(target_arch = "x86_64", feature = "ssse3"))]
+    {
+        // `pshufb` (SSSE3) has shipped on every x86_64 since 2007; the
+        // scalar scan stays as the portable and no-SSSE3 fallback.
+        if std::is_x86_feature_detected!("ssse3") {
+            // SAFETY: the feature was just detected at runtime.
+            return unsafe { ssse3::find_non_name_byte(colon, haystack) };
+        }
+    }
+    find_non_name_byte_scalar(colon, haystack)
+}
+
+/// The scalar chunked scan, shared by non-x86_64 targets and machines
+/// without SSSE3.
+#[inline]
+fn find_non_name_byte_scalar(colon: bool, haystack: &[u8]) -> usize {
     let (chunks, rest) = haystack.as_chunks::<CHUNK>();
     for (i, chunk) in chunks.iter().enumerate() {
         let mask = name_mask(chunk, colon);
@@ -64,6 +80,76 @@ pub fn find_non_name_byte(colon: bool, haystack: &[u8]) -> usize {
         .position(|&b| !is_plain_name_byte(b, colon))
         .map(|i| chunks.len() * CHUNK + i)
         .unwrap_or(haystack.len())
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "ssse3"))]
+mod ssse3 {
+    //! `pshufb` nibble-table classification of the plain name class: one
+    //! 16-byte table lookup per nibble half, AND-ed together, yields the
+    //! per-lane membership bit — about seven instructions per chunk
+    //! against the ~40 the scalar-masking form compiles to.
+
+    use core::arch::x86_64::{
+        _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
+    };
+
+    /// bit `h` of `LUT[c & 0xF]` is set exactly when the byte
+    /// `(h << 4) | (c & 0xF)` is in the name class (the class is pure
+    /// ASCII, so only high nibbles 0-7 ever appear).
+    const fn build_lut(colon: bool) -> [u8; 16] {
+        let mut lut = [0u8; 16];
+        let mut c = 0usize;
+        while c < 256 {
+            let b = c as u8;
+            let in_class = b.is_ascii_alphanumeric() || b == b'_' || (colon && b == b':');
+            if in_class {
+                lut[(b & 0xF) as usize] |= 1 << (b >> 4);
+            }
+            c += 1;
+        }
+        lut
+    }
+
+    static LUT_NAME: [u8; 16] = build_lut(false);
+    static LUT_NAME_COLON: [u8; 16] = build_lut(true);
+    /// `BITS[h] = 1 << h` for the ASCII high nibbles; zero beyond, which
+    /// also keeps every byte >= 0x80 out of the class.
+    static BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    /// SAFETY: reads stay inside `haystack` (whole 16-byte chunks only)
+    /// and every call requires SSSE3, which the caller detects first.
+    #[target_feature(enable = "ssse3")]
+    pub(crate) unsafe fn find_non_name_byte(colon: bool, haystack: &[u8]) -> usize {
+        let lut = unsafe {
+            _mm_loadu_si128(if colon {
+                LUT_NAME_COLON.as_ptr()
+            } else {
+                LUT_NAME.as_ptr()
+            } as *const _)
+        };
+        let bits = unsafe { _mm_loadu_si128(BITS.as_ptr() as *const _) };
+        let (chunks, rest) = haystack.as_chunks::<16>();
+        for (i, chunk) in chunks.iter().enumerate() {
+            // SAFETY: `_mm_loadu_si128` reads exactly the 16 bytes of
+            // the chunk; the rest of the intrinsics are safe wrappers.
+            let x = unsafe { _mm_loadu_si128(chunk.as_ptr() as *const _) };
+            let hi = _mm_and_si128(_mm_srli_epi16(x, 4), _mm_set1_epi8(0x0F));
+            let lo = _mm_and_si128(x, _mm_set1_epi8(0x0F));
+            // bit h of LUT[l] AND bit l of BITS[h]: zero exactly where
+            // the byte is in the class — `movemask` over the zero test
+            // flags the out-of-class positions this scan is looking for.
+            let m = _mm_and_si128(_mm_shuffle_epi8(lut, lo), _mm_shuffle_epi8(bits, hi));
+            let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(m, _mm_setzero_si128())) as u16;
+            if mask != 0 {
+                return i * 16 + mask.trailing_zeros() as usize;
+            }
+        }
+        rest.iter()
+            .position(|&b| !b.is_ascii_alphanumeric() && b != b'_' && !(colon && b == b':'))
+            .map(|i| chunks.len() * 16 + i)
+            .unwrap_or(haystack.len())
+    }
 }
 
 /// Hit bitmap for one chunk: bit i is set when `chunk[i] == needle`.
