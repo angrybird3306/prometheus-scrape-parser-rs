@@ -13,18 +13,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use rustc_hash::FxHashMap;
-
-use crate::assemble::resolve_family_name;
-use crate::error::{Disposition, Error, ErrorKind};
+use crate::error::{Disposition, Error};
 use crate::lexer::LineView;
-use crate::model::MetricType;
 
 /// Per-line validation policy. The lexer produces the structural view of a
 /// line; the mode decides whether it is acceptable and what happens when it
 /// is not. Modes carry per-parse validation state; a mode instance is
 /// single-use — the zero-copy parser moves it across instances through
 /// [`crate::TextParser::release`].
+///
+/// A mode with [`Disposition::Abort`] and a name scheme — [`StrictMode`]
+/// and anything shaped like it — additionally gets the classic ruleset
+/// (name charsets, the `__name__` reserved label, unknown escapes, the
+/// per-family HELP/TYPE/sample machine) woven into lexing at Go's
+/// validation positions, so multi-violation lines report Go's winner.
+/// `check` then sees only lines that passed the weave.
 pub trait Mode: Send {
     fn check(&mut self, line: &mut LineView<'_>, line_no: u64) -> Result<(), Error>;
     fn disposition(&self) -> Disposition;
@@ -89,7 +92,7 @@ impl Scheme {
     }
 
     /// Mirrors model.ValidationScheme.IsValidLabelName (no colon).
-    fn is_valid_label_name(&self, name: &str) -> bool {
+    pub(crate) fn is_valid_label_name(&self, name: &str) -> bool {
         match self {
             Scheme::Legacy => {
                 let mut bytes = name.bytes();
@@ -104,22 +107,16 @@ impl Scheme {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-struct FamilyState {
-    help_info_captured: bool,
-    metric_type: Option<MetricType>,
-    sample: bool,
-}
-
-/// Enforces the full classic-format rule set: name charsets per scheme, the
+/// Enforces the classic-format rule set: name charsets per scheme, the
 /// `__name__` reserved label, unknown escapes, and the per-family
 /// HELP/TYPE/sample state machine keyed by the suffix-resolved family name
 /// (mirroring Go's setOrCreateCurrentMF). The first violation aborts the
-/// parse.
+/// parse. The whole ruleset is woven into lexing at Go's validation
+/// positions — see [`Weave`](crate::assemble::Weave) — so multi-violation
+/// lines report Go's winner; `check` sees only lines that passed.
 #[derive(Debug, Clone)]
 pub struct StrictMode {
     scheme: Scheme,
-    families: FxHashMap<String, FamilyState>,
 }
 
 impl Default for StrictMode {
@@ -138,90 +135,13 @@ impl StrictMode {
     }
 
     pub fn with_scheme(scheme: Scheme) -> Self {
-        StrictMode {
-            scheme,
-            families: FxHashMap::default(),
-        }
+        StrictMode { scheme }
     }
 }
 
 impl Mode for StrictMode {
-    fn check(&mut self, line: &mut LineView<'_>, line_no: u64) -> Result<(), Error> {
-        let at = |kind: ErrorKind| Error {
-            line: line_no,
-            kind,
-        };
-        match line {
-            LineView::Blank | LineView::Comment => Ok(()),
-            LineView::Help { name, text: _ } => {
-                let target = resolve_family_name(&name.decoded, |n| {
-                    self.families.get(n).map(|st| st.metric_type)
-                });
-                let st = match self.families.get_mut(target) {
-                    Some(st) => st,
-                    None => {
-                        self.families
-                            .insert(target.to_string(), FamilyState::default());
-                        self.families.get_mut(target).unwrap()
-                    }
-                };
-                if st.help_info_captured {
-                    return Err(at(ErrorKind::SecondHelpLine {
-                        name: target.to_string(),
-                    }));
-                }
-                st.help_info_captured = true;
-                Ok(())
-            }
-            LineView::Type { name, metric_type } => {
-                let target = resolve_family_name(&name.decoded, |n| {
-                    self.families.get(n).map(|st| st.metric_type)
-                });
-                let st = match self.families.get_mut(target) {
-                    Some(st) => st,
-                    None => {
-                        self.families
-                            .insert(target.to_string(), FamilyState::default());
-                        self.families.get_mut(target).unwrap()
-                    }
-                };
-                if st.metric_type.is_some() || st.sample {
-                    return Err(at(ErrorKind::SecondTypeLine {
-                        name: target.to_string(),
-                    }));
-                }
-                st.metric_type = Some(*metric_type);
-                Ok(())
-            }
-            LineView::Sample(s) => {
-                for l in &s.labels {
-                    if l.name == "__name__" {
-                        return Err(at(ErrorKind::ReservedLabelName));
-                    }
-                    // A plain label set's character class was proven by the
-                    // name scan; only the reserved-name rule still applies.
-                    if !s.labels_plain && !self.scheme.is_valid_label_name(&l.name) {
-                        return Err(at(ErrorKind::InvalidLabelNameQuoted {
-                            name: l.name.to_string(),
-                        }));
-                    }
-                }
-                let target = resolve_family_name(&s.name.decoded, |n| {
-                    self.families.get(n).map(|st| st.metric_type)
-                });
-                let st = match self.families.get_mut(target) {
-                    Some(st) => st,
-                    None => {
-                        self.families
-                            .insert(target.to_string(), FamilyState::default());
-                        self.families.get_mut(target).unwrap()
-                    }
-                };
-                st.sample = true;
-                st.metric_type.get_or_insert(MetricType::Untyped);
-                Ok(())
-            }
-        }
+    fn check(&mut self, _line: &mut LineView<'_>, _line_no: u64) -> Result<(), Error> {
+        Ok(())
     }
 
     fn disposition(&self) -> Disposition {
@@ -230,9 +150,5 @@ impl Mode for StrictMode {
 
     fn name_scheme(&self) -> Option<Scheme> {
         Some(self.scheme)
-    }
-
-    fn reset(&mut self) {
-        self.families.clear();
     }
 }

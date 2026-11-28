@@ -260,14 +260,20 @@ impl<'a, M: Mode> TextParser<'a, M> {
         self.line_no += 1;
         self.stats.lines_total += 1;
         self.last_blank = false;
+        // Field-split borrows: the weave holds the assembler while lexing.
+        let assembler = &mut self.assembler;
+        let labels = &mut self.labels;
+        let scratch = &mut self.scratch;
+        let mut weave = (strict && scheme.is_some()).then(|| assembler.weave(scheme.unwrap()));
         let lexed = lex_line(
             line,
             eol_is_newline,
             scheme,
-            &mut self.labels,
-            &mut self.scratch,
+            labels,
+            scratch,
             stage,
             strict,
+            weave.as_mut(),
         );
         // A blank or comment line touches no family: an instance folding
         // only those leaves the carried family where it is.

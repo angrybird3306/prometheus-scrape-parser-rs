@@ -20,6 +20,7 @@ use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::error::ErrorKind;
 use crate::lexer::{SampleLine, Token, parse_float_token};
+use crate::mode::Scheme;
 use crate::model::{
     Bucket, HistogramValue, IntOrFloat, Label, Metric, MetricFamily, MetricType, MetricValue,
     Quantile, SummaryValue,
@@ -266,15 +267,6 @@ fn label_sets_equal(stored: &[Label<'_>], probe: &[Label<'_>]) -> bool {
             || same_label_set(stored, probe))
 }
 
-fn duplicate_label_names(labels: &[Label<'_>]) -> bool {
-    for (i, l) in labels.iter().enumerate() {
-        if labels[..i].iter().any(|p| p.name == l.name) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Partitions a sample's label set in place: regular labels keep their
 /// order packed at the front, special `quantile`/`le` entries are parsed
 /// into the bound and dropped. Go validates every special label, so the
@@ -309,7 +301,9 @@ fn strip_special_labels<'a, 'v>(
 
 /// One family's stream-wide state in the single family table: the live
 /// pending slot when the generation matches, first-wins metadata, and
-/// whether a type was assigned. Key presence is the created shadow.
+/// whether a type was assigned. Key presence is the created shadow. The
+/// `*_seen` flags are the strict weave's second-line gates (Go's
+/// `Help != nil` / `Type != nil`), written by the weave probes only.
 #[derive(Default)]
 struct FamilyEntry {
     stamp: u32,
@@ -317,6 +311,9 @@ struct FamilyEntry {
     help: Option<String>,
     metric_type: Option<MetricType>,
     typed: bool,
+    help_seen: bool,
+    type_seen: bool,
+    sample_seen: bool,
 }
 
 impl FamilyEntry {
@@ -345,6 +342,112 @@ impl FamilyTable {
     }
 }
 
+/// Which kind of comment line the strict weave gates.
+#[derive(Clone, Copy)]
+pub(crate) enum CommentKind {
+    Help,
+    Type,
+}
+
+/// The strict weave for one line: the checks Go's state machine runs at its
+/// reading positions, called from the lexer's hooks. The state lives on the
+/// assembler's single family table, so a strict sample line resolves its
+/// family once, at the name probe, instead of once in the mode and once in
+/// the fold.
+pub(crate) struct Weave<'w, 'a> {
+    asm: &'w mut Assembler<'a>,
+    scheme: Scheme,
+    /// The current sample line's family type from the name probe: the
+    /// quantile/le rules key on it, exactly as Go keys on the currentMF.
+    family: Option<Option<MetricType>>,
+}
+
+impl<'a> Weave<'_, 'a> {
+    /// Go's `setOrCreateCurrentMF` at a sample's name: resolve (through the
+    /// one-line raw-name memory), mark the family sample-seen, and hold the
+    /// family's type for the label hooks.
+    pub(crate) fn sample_name(&mut self, raw: &str) {
+        self.family = Some(self.asm.strict_sample(raw));
+    }
+
+    /// Go's `startLabelName` checks, at label-name read time before the
+    /// label value: the reserved label, the scheme charset, and the
+    /// duplicate scan over the labels read so far — with the quantile/le
+    /// exemption keyed on the family type.
+    pub(crate) fn label_name(
+        &mut self,
+        sample_raw: &str,
+        name: &str,
+        plain: bool,
+        prior: &[Label<'_>],
+    ) -> Result<(), ErrorKind> {
+        if name == "__name__" {
+            return Err(ErrorKind::ReservedLabelName);
+        }
+        if !plain && !self.scheme.is_valid_label_name(name) {
+            return Err(ErrorKind::InvalidLabelNameQuoted {
+                name: name.to_string(),
+            });
+        }
+        let ty = self.family.flatten().unwrap_or(MetricType::Untyped);
+        let exempt = |n: &str| match ty {
+            MetricType::Summary => n == "quantile",
+            MetricType::Histogram | MetricType::GaugeHistogram => n == "le",
+            _ => false,
+        };
+        let dup = !exempt(name) && prior.iter().any(|l| l.name == name && !exempt(&l.name));
+        if dup {
+            return Err(ErrorKind::DuplicateLabelNames {
+                family: self.asm.family_name(sample_raw).to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Go's `startLabelValue` special treatment: a quantile value on a
+    /// summary family and an `le` value on a histogram family are parsed
+    /// at value-read time, before the rest of the line.
+    pub(crate) fn label_value(&mut self, name: &str, value: &str) -> Result<(), ErrorKind> {
+        match (self.family.flatten().unwrap_or(MetricType::Untyped), name) {
+            (MetricType::Summary, "quantile") => {
+                parse_float_token(value).map_err(|_| ErrorKind::ExpectedQuantileFloat {
+                    got: value.to_string(),
+                })?;
+            }
+            (MetricType::Histogram | MetricType::GaugeHistogram, "le") => {
+                parse_float_token(value).map_err(|_| ErrorKind::ExpectedLeFloat {
+                    got: value.to_string(),
+                })?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Go's `readingHelp`/`readingType` gates, before the docstring or the
+    /// type token is read. A sample arms the second-TYPE gate exactly as
+    /// Go's implicit `Untyped` write does.
+    pub(crate) fn comment_name(&mut self, raw: &str, kind: CommentKind) -> Result<(), ErrorKind> {
+        let resolved = self.asm.family_name(raw);
+        let (help_seen, type_seen, sample_seen) = self.asm.strict_comment(resolved, kind);
+        let seen = match kind {
+            CommentKind::Help => help_seen,
+            CommentKind::Type => type_seen || sample_seen,
+        };
+        if seen {
+            return Err(match kind {
+                CommentKind::Help => ErrorKind::SecondHelpLine {
+                    name: resolved.to_string(),
+                },
+                CommentKind::Type => ErrorKind::SecondTypeLine {
+                    name: resolved.to_string(),
+                },
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Fully owned copy detached from any input lifetime: the zero-copy
 /// parser's carried families must survive the instance that read them.
 fn into_owned_static(text: &str) -> Cow<'static, str> {
@@ -363,6 +466,11 @@ pub(crate) struct Assembler<'a> {
     /// metadata fold, yield, or compaction — anything that can change a
     /// name's resolution or slot.
     last: Option<(Cow<'a, str>, usize)>,
+    /// The strict weave's one-line memory: the previous sample line's raw
+    /// name and its family's type. Consecutive same-family lines skip the
+    /// suffix resolution and the table probe entirely; cleared wherever
+    /// `last` is, for the same reason.
+    strict_last: Option<(String, Option<MetricType>)>,
     /// Indices of the families surviving pruning, in creation order; filled
     /// by [`Assembler::flush_ready`], consumed by [`Assembler::take_next`].
     ready_indices: Vec<u32>,
@@ -384,6 +492,66 @@ impl<'a> Assembler<'a> {
 
     pub(crate) fn family_name<'r>(&self, raw: &'r str) -> &'r str {
         resolve_family_name(raw, |name| self.lookup_type(name))
+    }
+
+    /// The strict weave for one line, over the single family table.
+    pub(crate) fn weave(&mut self, scheme: Scheme) -> Weave<'_, 'a> {
+        Weave {
+            asm: self,
+            scheme,
+            family: None,
+        }
+    }
+
+    /// The sample-name probe: resolve through the one-line raw-name memory,
+    /// mark the family sample-seen (Go's implicit `Untyped` write at the
+    /// name position arms the second-TYPE gate), and answer the entry's
+    /// type for the label hooks.
+    fn strict_sample(&mut self, raw: &str) -> Option<MetricType> {
+        if let Some((last, ty)) = &self.strict_last
+            && last.as_str() == raw
+        {
+            return *ty;
+        }
+        let resolved = self.family_name(raw);
+        let ty = match self.families.map.get_mut(resolved) {
+            Some(entry) => {
+                entry.sample_seen = true;
+                entry.metric_type
+            }
+            None => {
+                self.families.map.insert(
+                    resolved.to_string(),
+                    FamilyEntry {
+                        stamp: self.families.stamp,
+                        slot: None,
+                        help: None,
+                        metric_type: None,
+                        typed: false,
+                        help_seen: false,
+                        type_seen: false,
+                        sample_seen: true,
+                    },
+                );
+                None
+            }
+        };
+        self.strict_last = Some((raw.to_string(), ty));
+        ty
+    }
+
+    /// The comment-name probe: read the second-line flags, then mark the
+    /// gate the line belongs to (arming the next line of the kind). An
+    /// entry absent from the table is created — Go's `setOrCreateCurrentMF`
+    /// does the same before its gates run.
+    fn strict_comment(&mut self, resolved: &str, kind: CommentKind) -> (bool, bool, bool) {
+        let entry = self.families.map.entry(resolved.to_owned()).or_default();
+        let flags = (entry.help_seen, entry.type_seen, entry.sample_seen);
+        match kind {
+            CommentKind::Help => entry.help_seen = true,
+            CommentKind::Type => entry.type_seen = true,
+        }
+        flags
     }
 
     // The Cow preserves the borrowed/owned name distinction: a borrowed
@@ -424,6 +592,9 @@ impl<'a> Assembler<'a> {
                         help: None,
                         metric_type: None,
                         typed: false,
+                        help_seen: false,
+                        type_seen: false,
+                        sample_seen: false,
                     },
                 );
                 self.pending_metric_families.push(PendingMetricFamily {
@@ -453,6 +624,7 @@ impl<'a> Assembler<'a> {
             return *slot;
         }
         self.last = None;
+        self.strict_last = None;
         let resolved = match &name.decoded {
             Cow::Borrowed(s) => {
                 // `s` derefs to a true 'a input slice, so the resolved key
@@ -473,6 +645,7 @@ impl<'a> Assembler<'a> {
     /// Folds a HELP line: first wins, on the instance and in the table.
     pub(crate) fn fold_help(&mut self, name: Token<'a>, text: Token<'a>) {
         self.last = None;
+        self.strict_last = None;
         let i = self.resolve_idx(&name);
         if self.pending_metric_families[i].help.is_none() {
             let remembered = text.decoded.into_owned();
@@ -494,6 +667,7 @@ impl<'a> Assembler<'a> {
         // default. Check before `resolve_idx`, whose creation would put
         // the name into the assigned set itself.
         self.last = None;
+        self.strict_last = None;
         let assigned = {
             let resolved = self.family_name(&name.decoded);
             self.families.map.get(resolved).is_some_and(|e| e.typed)
@@ -543,15 +717,7 @@ impl<'a> Assembler<'a> {
             MetricType::Histogram | MetricType::GaugeHistogram => {
                 self.fold_histogram(sample, idx, strict)
             }
-            _ => {
-                if strict && duplicate_label_names(&sample.labels) {
-                    Err(ErrorKind::DuplicateLabelNames {
-                        family: self.pending_metric_families[idx].name.to_string(),
-                    })
-                } else {
-                    self.fold_plain(sample, idx, strict)
-                }
-            }
+            _ => self.fold_plain(sample, idx, strict),
         }
     }
 
@@ -579,11 +745,6 @@ impl<'a> Assembler<'a> {
         strict: bool,
     ) -> Result<(), ErrorKind> {
         let (bound, rest) = strip_special_labels(&mut sample.labels, "quantile");
-        if strict && duplicate_label_names(rest) {
-            return Err(ErrorKind::DuplicateLabelNames {
-                family: self.pending_metric_families[idx].name.to_string(),
-            });
-        }
         let quantile = match bound {
             None => None,
             Some(Ok(q)) => Some(q),
@@ -664,11 +825,6 @@ impl<'a> Assembler<'a> {
         strict: bool,
     ) -> Result<(), ErrorKind> {
         let (bound, rest) = strip_special_labels(&mut sample.labels, "le");
-        if strict && duplicate_label_names(rest) {
-            return Err(ErrorKind::DuplicateLabelNames {
-                family: self.pending_metric_families[idx].name.to_string(),
-            });
-        }
         let le = match bound {
             None => None,
             Some(Ok(l)) => Some(l),
@@ -789,6 +945,7 @@ impl<'a> Assembler<'a> {
             }
         }
         self.last = None;
+        self.strict_last = None;
         pruned
     }
 
@@ -809,6 +966,7 @@ impl<'a> Assembler<'a> {
             }
         }
         self.last = None;
+        self.strict_last = None;
         Some(std::mem::take(&mut self.pending_metric_families[index as usize]).into())
     }
 
@@ -941,6 +1099,9 @@ impl<'a> Assembler<'a> {
                         help: help.as_deref().map(str::to_owned),
                         metric_type: Some(metric_type),
                         typed: true,
+                        help_seen: false,
+                        type_seen: false,
+                        sample_seen: false,
                     },
                 );
             }
@@ -971,6 +1132,7 @@ impl<'a> Assembler<'a> {
     pub(crate) fn restore_family_table(&mut self, families: FamilyTable) {
         self.families = families;
         self.last = None;
+        self.strict_last = None;
     }
 }
 

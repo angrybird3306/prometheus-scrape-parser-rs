@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::assemble::{CommentKind, Weave};
 use crate::error::ErrorKind;
 use crate::mode::Scheme;
 use crate::model::{Label, MetricType};
@@ -81,9 +82,6 @@ pub enum LineView<'a> {
 pub struct SampleLine<'a> {
     pub name: Token<'a>,
     pub labels: Vec<Label<'a>>,
-    /// Every label name came off the unquoted fast path: the character
-    /// class is proven, strict mode skips its per-label re-scan.
-    pub labels_plain: bool,
     pub value: f64,
     /// Raw timestamp token; LenientMode additionally tolerates fractional
     /// values by truncating to whole milliseconds.
@@ -515,6 +513,7 @@ fn is_label_name_start(b: u8) -> bool {
 /// decoded text (borrow the line verbatim, or detach it as owned text).
 /// `strict` runs Go's spurious-text-after-timestamp check; lenient only
 /// rejects leftover tokens past the timestamp.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lex_line<'a, 'l, S: Stage<'a, 'l>>(
     line: &'a [u8],
     eol_is_newline: bool,
@@ -523,14 +522,15 @@ pub(crate) fn lex_line<'a, 'l, S: Stage<'a, 'l>>(
     scratch: &mut Vec<u8>,
     stage: S,
     strict: bool,
+    weave: Option<&mut Weave<'_, '_>>,
 ) -> Result<LineView<'l>, LexError> {
     let mut lx = Lexer::new(line, eol_is_newline, stage);
     lx.skip_blanks();
     match lx.cur {
         None => Ok(LineView::Blank),
-        Some(b'#') => lex_comment(&mut lx, scheme, scratch),
-        Some(b'{') => lex_sample(&mut lx, true, scheme, labels, scratch, strict),
-        Some(_) => lex_sample(&mut lx, false, scheme, labels, scratch, strict),
+        Some(b'#') => lex_comment(&mut lx, scheme, weave, scratch),
+        Some(b'{') => lex_sample(&mut lx, true, scheme, labels, scratch, strict, weave),
+        Some(_) => lex_sample(&mut lx, false, scheme, labels, scratch, strict, weave),
     }
 }
 
@@ -622,6 +622,7 @@ fn check_escape(tok: &Token<'_>, scheme: Option<Scheme>) -> Result<(), ErrorKind
 fn lex_comment<'a, 'l, S: Stage<'a, 'l>>(
     lx: &mut Lexer<'a, 'l, S>,
     scheme: Option<Scheme>,
+    weave: Option<&mut Weave<'_, '_>>,
     scratch: &mut Vec<u8>,
 ) -> Result<LineView<'l>, LexError> {
     lx.skip_blanks();
@@ -649,6 +650,16 @@ fn lex_comment<'a, 'l, S: Stage<'a, 'l>>(
     lx.skip_blanks();
     if lx.cur.is_none() {
         return Ok(LineView::Comment);
+    }
+    // Go's readingHelp/readingType gates: the second-line check fires
+    // before the docstring or the type token is read.
+    if let Some(w) = weave {
+        let kind = if is_help {
+            CommentKind::Help
+        } else {
+            CommentKind::Type
+        };
+        w.comment_name(&name.decoded, kind).map_err(LexError::new)?;
     }
     if is_help {
         let raw = lx.rest_from_current();
@@ -684,10 +695,10 @@ fn lex_sample<'a, 'l, S: Stage<'a, 'l>>(
     labels: &mut Vec<Label<'l>>,
     scratch: &mut Vec<u8>,
     strict: bool,
+    mut weave: Option<&mut Weave<'_, '_>>,
 ) -> Result<LineView<'l>, LexError> {
     let mut name: Option<Token<'l>> = None;
     let mut name_inside = false;
-    let mut labels_plain = true;
     let err = |e: ErrorKind| LexError::new(e);
     if !started_with_brace {
         let tok = lx.read_name(true, true, scratch).map_err(err)?;
@@ -699,6 +710,11 @@ fn lex_sample<'a, 'l, S: Stage<'a, 'l>>(
         // scheme check would re-verify the same bytes.
         if !tok.plain {
             check_metric_name_scheme(&tok.decoded, scheme).map_err(LexError::new)?;
+        }
+        // Go's setOrCreateCurrentMF: the sample name resolves and arms the
+        // family before any label is read.
+        if let Some(w) = weave.as_mut() {
+            w.sample_name(&tok.decoded);
         }
         name = Some(tok);
         lx.skip_blanks_if_current_blank();
@@ -721,7 +737,6 @@ fn lex_sample<'a, 'l, S: Stage<'a, 'l>>(
             let utf8_metric = started_with_brace && name.is_none() && !name_inside;
             let label_name = lx.read_name(false, utf8_metric, scratch).map_err(err)?;
             check_escape(&label_name, scheme).map_err(err)?;
-            labels_plain &= label_name.plain;
             if label_name.decoded.is_empty() {
                 return Err(err(ErrorKind::InvalidLabelNameForMetric {
                     family: name
@@ -729,6 +744,21 @@ fn lex_sample<'a, 'l, S: Stage<'a, 'l>>(
                         .map(|n| n.decoded.to_string())
                         .unwrap_or_default(),
                 }));
+            }
+            // Go's startLabelName checks: reserved label, scheme charset,
+            // duplicates over the pairs read so far — before the value. The
+            // first token of a brace-start line is the metric-name claim,
+            // not a label.
+            if !(started_with_brace && name.is_none())
+                && let Some(w) = weave.as_mut()
+            {
+                w.label_name(
+                    name.as_ref().unwrap().decoded.as_ref(),
+                    &label_name.decoded,
+                    label_name.plain,
+                    labels,
+                )
+                .map_err(err)?;
             }
             lx.skip_blanks_if_current_blank();
             if lx.cur != Some(b'=') {
@@ -742,6 +772,10 @@ fn lex_sample<'a, 'l, S: Stage<'a, 'l>>(
                         Some(b',') => {
                             check_metric_name_scheme(&label_name.decoded, scheme)
                                 .map_err(LexError::new)?;
+                            // The claimed name runs setOrCreateCurrentMF.
+                            if let Some(w) = weave.as_mut() {
+                                w.sample_name(&label_name.decoded);
+                            }
                             name = Some(label_name);
                             name_inside = true;
                             continue;
@@ -749,6 +783,9 @@ fn lex_sample<'a, 'l, S: Stage<'a, 'l>>(
                         Some(b'}') => {
                             check_metric_name_scheme(&label_name.decoded, scheme)
                                 .map_err(LexError::new)?;
+                            if let Some(w) = weave.as_mut() {
+                                w.sample_name(&label_name.decoded);
+                            }
                             name = Some(label_name);
                             lx.skip_blanks();
                             break;
@@ -776,6 +813,12 @@ fn lex_sample<'a, 'l, S: Stage<'a, 'l>>(
             }
             let label_value = lx.read_label_value(scratch).map_err(err)?;
             check_escape(&label_value, scheme).map_err(err)?;
+            // Go validates a summary family's quantile and a histogram
+            // family's `le` at value-read time, before the next label.
+            if let Some(w) = weave.as_mut() {
+                w.label_value(&label_name.decoded, &label_value.decoded)
+                    .map_err(err)?;
+            }
             lx.skip_blanks();
             match lx.cur {
                 Some(b',') => {
@@ -865,7 +908,6 @@ fn lex_sample<'a, 'l, S: Stage<'a, 'l>>(
     Ok(LineView::Sample(SampleLine {
         name,
         labels: std::mem::take(labels),
-        labels_plain,
         value,
         timestamp_raw,
     }))
